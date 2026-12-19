@@ -1,5 +1,6 @@
 import hashlib
 import os
+import re
 import shutil
 import tempfile
 import traceback
@@ -12,6 +13,7 @@ from langchain_classic.retrievers import EnsembleRetriever
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_community.retrievers import BM25Retriever
 from langchain_community.vectorstores import FAISS
+from langchain_core.documents import Document
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
@@ -35,13 +37,18 @@ _ACTIVE_ID: Optional[str] = None
 _EMBEDDINGS: Optional[OpenAIEmbeddings] = None
 _LAST_ERROR: Optional[str] = None
 
+_SECTION_QUERY_RE = re.compile(
+    r"\b(section|structure|routes|pages|checklist|list all|everything|full|overview|tree)\b",
+    re.IGNORECASE,
+)
+
 
 class QueryReq(BaseModel):
     question: str
     session_id: str = "default"
     doc_id: Optional[str] = None
     temperature: float = 0.2
-    top_k: int = 4
+    top_k: int = 40
     history: Optional[List[dict]] = None
 
 
@@ -52,6 +59,20 @@ def get_embeddings() -> OpenAIEmbeddings:
             model=os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small"),
         )
     return _EMBEDDINGS
+
+
+def _dedupe_docs(docs: List[Document], limit: int) -> List[Document]:
+    seen = set()
+    unique: List[Document] = []
+    for d in docs:
+        key = (d.metadata.get("page"), re.sub(r"\s+", " ", d.page_content.strip())[:140])
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(d)
+        if len(unique) >= limit:
+            break
+    return unique
 
 
 def index_pdf(pdf_path: Path, filename: str) -> dict:
@@ -68,25 +89,32 @@ def index_pdf(pdf_path: Path, filename: str) -> dict:
         raise ValueError("No text could be extracted from this PDF.")
 
     emb = get_embeddings()
+    expected_dim = len(emb.embed_query("dimension check"))
+
     if (index_dir / "index.faiss").exists():
         vs = FAISS.load_local(
             str(index_dir),
             emb,
             allow_dangerous_deserialization=True,
         )
+        if vs.index.d != expected_dim:
+            shutil.rmtree(index_dir, ignore_errors=True)
+            vs = FAISS.from_documents(chunks, emb)
+            vs.save_local(str(index_dir))
     else:
         vs = FAISS.from_documents(chunks, emb)
         vs.save_local(str(index_dir))
 
     bm25 = BM25Retriever.from_documents(chunks)
-    bm25.k = 6
-    dense = vs.as_retriever(search_kwargs={"k": 6})
+    bm25.k = 60
+    dense = vs.as_retriever(search_kwargs={"k": 60})
     retriever = EnsembleRetriever(retrievers=[bm25, dense], weights=[0.4, 0.6])
 
     record = {
         "doc_id": doc_id,
         "filename": filename,
         "chunks": len(chunks),
+        "all_chunks": chunks,
         "retriever": retriever,
     }
     _DOCS[doc_id] = record
@@ -183,7 +211,19 @@ def query(req: QueryReq):
             )
 
         doc = _DOCS[doc_id]
-        docs = doc["retriever"].invoke(req.question)[: req.top_k]
+        retrieved = doc["retriever"].invoke(req.question)
+        docs = _dedupe_docs(retrieved, req.top_k)
+
+        # For broad section/structure questions, pull all chunks from hit pages
+        # (and the immediately following page) so multi-page lists aren't cut off.
+        if _SECTION_QUERY_RE.search(req.question):
+            hit_pages = {d.metadata.get("page") for d in docs if d.metadata.get("page") is not None}
+            expanded_pages = hit_pages | {p + 1 for p in hit_pages}
+            page_chunks = [
+                c for c in doc.get("all_chunks", []) if c.metadata.get("page") in expanded_pages
+            ]
+            docs = _dedupe_docs(docs + page_chunks, max(req.top_k, 60))
+
         context = "\n\n---\n\n".join(
             f"[Page {d.metadata.get('page', '?')}] {d.page_content}" for d in docs
         )
@@ -210,7 +250,9 @@ def query(req: QueryReq):
                 "provided context (e.g., Web Player, BFF layer, CDN/audio streaming, OAuth, "
                 "micro-frontends, caching, or API gateway details) and use the conversation "
                 "history to resolve follow-up questions. Cite page numbers for every claim. "
-                "If the context does not contain the answer, say so.",
+                "If the context does not contain the answer, say so. "
+                "When asked for a section, architecture tree, or checklist, list every sub-item "
+                "and nested route present in the retrieved chunks without omitting later pages.",
             ),
             MessagesPlaceholder(variable_name="chat_history"),
             ("human", "Context:\n{context}\n\nQuestion:\n{question}"),
